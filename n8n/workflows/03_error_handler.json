@@ -1,0 +1,119 @@
+{
+  "id": "lendloop-error-handler",
+  "name": "LendLoop - Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "33333333-3333-4333-8333-333333333301",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.N8N_INBOUND_API_SECRET;\nconst err = $input.first().json;\nconst workflowName = err.workflow?.name || 'unknown-workflow';\nconst executionId = String(err.execution?.id || Date.now());\nconst rawError = String(err.execution?.error?.message || 'Workflow execution error')\n  .replace(/(Bearer\\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')\n  .replace(/(v1=)[0-9a-f]{64}/gi, '$1[REDACTED]');\n\nconst summary = `Workflow \"${workflowName}\" failed (exec ${executionId}): ${rawError.slice(0, 140)}`;\nconst bodyObj = {\n  idempotencyKey: `err:${workflowName}:${executionId}`,\n  workflow: 'error_handler',\n  eventType: 'workflow_failed',\n  status: 'failed',\n  summary\n};\nconst rawBody = JSON.stringify(bodyObj);\nconst ts = String(Math.floor(Date.now() / 1000));\nconst sig = secret\n  ? 'v1=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex')\n  : '';\n\nreturn [{ json: { summary, rawBody, ts, sig } }];"
+      },
+      "id": "33333333-3333-4333-8333-333333333302",
+      "name": "Redact & Format Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/webhooks/n8n/automation-events' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.ts }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "33333333-3333-4333-8333-333333333303",
+      "name": "Record Failure in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $env.ALERT_WEBHOOK_URL }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "33333333-3333-4333-8333-333333333304",
+      "name": "Has Alert Sink?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [760, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.summary }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "33333333-3333-4333-8333-333333333305",
+      "name": "Send Ops Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1020, 400],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Redact & Format Error", "type": "main", "index": 0 }]]
+    },
+    "Redact & Format Error": {
+      "main": [
+        [
+          { "node": "Record Failure in Convex", "type": "main", "index": 0 },
+          { "node": "Has Alert Sink?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Has Alert Sink?": {
+      "main": [[{ "node": "Send Ops Alert", "type": "main", "index": 0 }], []]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "tags": [{ "name": "lendloop" }]
+}

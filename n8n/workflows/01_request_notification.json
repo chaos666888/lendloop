@@ -1,0 +1,154 @@
+{
+  "name": "LendLoop - Request Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/request-notification",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111101",
+      "name": "Loan Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "webhookId": "lendloop-request-notification"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.N8N_OUTBOUND_WEBHOOK_SECRET;\nif (!secret) {\n  throw new Error('Missing N8N_OUTBOUND_WEBHOOK_SECRET env var.');\n}\n\nconst item = $input.first().json;\nconst headers = Object.fromEntries(\n  Object.entries(item.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)])\n);\nconst sigHeader = headers['x-lendloop-signature'] || '';\nconst tsHeader = headers['x-lendloop-timestamp'] || '';\nif (!/^\\d{10,13}$/.test(tsHeader)) {\n  throw new Error('Malformed timestamp header.');\n}\nconst nowSec = Math.floor(Date.now() / 1000);\nif (Math.abs(nowSec - Number(tsHeader)) > 300) {\n  throw new Error('Webhook timestamp outside 300s replay window.');\n}\n\nconst rawBody = typeof item.rawBody === 'string' ? item.rawBody : JSON.stringify(item.body ?? {});\nconst expectedHex = crypto\n  .createHmac('sha256', secret)\n  .update(`${tsHeader}.${rawBody}`)\n  .digest('hex');\nconst expected = Buffer.from(`v1=${expectedHex}`, 'utf8');\nconst actual = Buffer.from(sigHeader.toLowerCase(), 'utf8');\nif (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {\n  throw new Error('Invalid HMAC signature on incoming Convex webhook.');\n}\n\nconst payload = typeof item.body === 'string' ? JSON.parse(item.body) : (item.body || JSON.parse(rawBody));\n\n// Data minimization: forward only non-PII notification fields\nreturn [\n  {\n    json: {\n      idempotencyKey: `n8n_req:${payload.eventId}`,\n      loanId: payload.loanId,\n      workflow: 'request_notification',\n      eventType: payload.eventType,\n      toolName: payload.toolName,\n      status: payload.status,\n      recipientDisplayName: payload.recipientDisplayName,\n      recipientRole: payload.recipientRole,\n      startDate: payload.startDate,\n      endDate: payload.endDate,\n      message: `[LendLoop] ${payload.recipientDisplayName}: \"${payload.toolName}\" is now ${payload.status} (${payload.startDate} to ${payload.endDate}).`\n    }\n  }\n];"
+      },
+      "id": "11111111-1111-4111-8111-111111111102",
+      "name": "Verify HMAC & Minimize Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $env.NOTIFICATION_WEBHOOK_URL }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111103",
+      "name": "Has Notification Sink?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.message, eventType: $json.eventType, status: $json.status }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111104",
+      "name": "Send Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [980, 200],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const src = $('Verify HMAC & Minimize Fields').first().json;\nreturn [{ json: src }];"
+      },
+      "id": "11111111-1111-4111-8111-111111111105",
+      "name": "Logged Mock Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst inboundSecret = $env.N8N_INBOUND_API_SECRET;\nif (!inboundSecret) {\n  throw new Error('Missing N8N_INBOUND_API_SECRET env var.');\n}\nconst src = $('Verify HMAC & Minimize Fields').first().json;\nconst bodyObj = {\n  idempotencyKey: src.idempotencyKey,\n  loanId: src.loanId,\n  workflow: 'request_notification',\n  eventType: src.eventType,\n  status: 'sent',\n  summary: `Notification sent for ${src.eventType}`\n};\nconst rawBody = JSON.stringify(bodyObj);\nconst ts = String(Math.floor(Date.now() / 1000));\nconst sig = 'v1=' + crypto.createHmac('sha256', inboundSecret).update(`${ts}.${rawBody}`).digest('hex');\nreturn [{ json: { rawBody, ts, sig } }];"
+      },
+      "id": "11111111-1111-4111-8111-111111111106",
+      "name": "Sign Convex Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/webhooks/n8n/automation-events' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.ts }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "11111111-1111-4111-8111-111111111107",
+      "name": "Record Automation Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1460, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Loan Event Webhook": {
+      "main": [[{ "node": "Verify HMAC & Minimize Fields", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC & Minimize Fields": {
+      "main": [[{ "node": "Has Notification Sink?", "type": "main", "index": 0 }]]
+    },
+    "Has Notification Sink?": {
+      "main": [
+        [{ "node": "Send Notification", "type": "main", "index": 0 }],
+        [{ "node": "Logged Mock Notification", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Notification": {
+      "main": [[{ "node": "Sign Convex Callback", "type": "main", "index": 0 }]]
+    },
+    "Logged Mock Notification": {
+      "main": [[{ "node": "Sign Convex Callback", "type": "main", "index": 0 }]]
+    },
+    "Sign Convex Callback": {
+      "main": [[{ "node": "Record Automation Status", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloop-error-handler"
+  },
+  "active": false,
+  "tags": [{ "name": "lendloop" }]
+}
